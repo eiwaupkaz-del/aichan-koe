@@ -1,0 +1,1 @@
+{ "name": "aichan-koe", "version": "0.15.0", "description": "会話の横に Claudeの愛ちゃんの窓を出す・通話の声で口を動かす・声のお願いは決定欄で確かめてから動く", "types": "./types/index.d.ts" }

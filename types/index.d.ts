@@ -1,0 +1,29 @@
+export type Mood = 'idle' | 'thinking' | 'working' | 'talking'
+export type Step = { content: string; status: 'pending' | 'in_progress' | 'completed' }
+export type View = { mood: Mood; doing: string; said: string; plan: Step[] }
+// 入力：rec は録音の様子・draft は入力欄に入れる文・field は入力欄を作り直す番号・note は窓の小さな知らせ
+// gate は声で届いたお願い（OK 待ち）の中身。空なら待っていない
+export type Listen = { rec: 'off' | 'rec' | 'busy'; draft: string; field: number; note: string; gate: string }
+// 会話の長さ：left は自動の要約（クリアの目安）まで残りの割合（0〜100）。分からないときは undefined
+export type Room = { left?: number; tokens?: number; limit?: number }
+// あとでメモ：Claude Code が書き、済んだら自分で消す
+export type Memo = { id: number; text: string; at: string }
+// 今週の使用量（プランの7日の枠）：percent は使った割合（0〜100）・resetsAt はリセットの日時（ISO）・at は読んだ時刻（HH:MM）
+export type Week = { percent?: number; resetsAt?: string; at?: string }
+// 通話の声を聞く係の様子（12/13）：state は off（聞いていない）・wait（聞いている）・talk（口を動かしている）・fail（聞けなかった）
+// note は聞けなかったわけ・at は時刻（HH:MM）・heard はこの通話で声が来たか
+export type EarView = { state: 'off' | 'wait' | 'talk' | 'fail'; note: string; at: string; heard: boolean }
+
+declare module 'claude-code' {
+  interface PluginState {
+    'aichan-koe': {
+      view: Shaped<View>
+      listen: Shaped<Listen>
+      room: Shaped<Room>
+      memo: Shaped<Memo[]>
+      week: Shaped<Week>
+      mouth: boolean
+      ear: Shaped<EarView>
+    }
+  }
+}
