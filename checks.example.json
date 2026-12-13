@@ -1,0 +1,27 @@
+{
+  "checks": {
+    "win-version": {
+      "host": "win",
+      "about": "Windows version (an ssh host name from ~/.ssh/config)",
+      "run": "cmd /c ver"
+    },
+    "web-8080": {
+      "host": "me@192.0.2.10",
+      "key": "~/.ssh/id_ed25519",
+      "about": "Does the web server on port 8080 answer?",
+      "run": "curl -s -o /dev/null -m 5 -w 'HTTP %{http_code}' http://127.0.0.1:8080/"
+    },
+    "web-uptime": {
+      "host": "me@192.0.2.10",
+      "key": "~/.ssh/id_ed25519",
+      "about": "How long the server has been up, and free disk space",
+      "run": "uptime; df -h / | tail -1"
+    }
+  },
+  "quiet": {
+    "match": "web-",
+    "hours": ["09:00-10:00", "21:00-22:00"],
+    "utcOffset": "+09:00",
+    "say": "Not checked during the live show."
+  }
+}

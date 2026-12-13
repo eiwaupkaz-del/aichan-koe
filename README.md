@@ -7,7 +7,7 @@ A mod (plugin) for the Claude Code desktop app that shows a small window with a 
 - **Ai-chan** (愛ちゃん) is the character's name. 愛 (*ai*) means "love" and sounds like "AI"; *-chan* is a friendly, casual suffix used for names in Japanese.
 - **koe** (声) means "voice".
 
-Version: 0.16.0
+Version: 0.17.0
 
 > **The window speaks Japanese, English, or Hindi.** Japanese is the default. Type `/aichan-lang en` for English or `/aichan-lang hi` for Hindi (see [Choosing the window language](#choosing-the-window-language)). The comments in the code are in Japanese. Below, button names are given in English, with the Japanese label in parentheses.
 
@@ -17,12 +17,15 @@ Version: 0.16.0
 - **Two gauges at the top of the window.**
   1. Weekly usage: how much of your plan's 7-day usage limit you have used (in %), and when it resets. It is refreshed every 30 minutes and after each reply.
   2. Context left: how much room is left before the conversation is automatically compacted (summarized). When less than 20% is left, a red message suggests writing a hand-over note and clearing the conversation.
+- **Call time left.** During a voice call, a gauge at the very top shows how many minutes are left before the call reaches its time limit. It turns yellow with 10 minutes left and red with 1 minute left. See [Call time left](#call-time-left).
+- **How many times the conversation was compacted.** Under the gauges, the window shows how many times this conversation has been compacted (automatic summaries and `/compact`). After more than 10 compactions, a red line says it is time to clear, and Claude is asked once to write a hand-over note; you then clear the conversation yourself.
 - **Voice requests are confirmed before anything happens (the decision box).**
   - Words that arrive from a voice call in the Claude app may have been misheard, so Claude does not act on them right away.
   - Read-only tools (reading or searching files, reading web pages, and so on) are allowed as usual. `hooks/readonly.ts` decides what counts as read-only.
   - Tools that write, edit, send, or run commands are blocked until you press the **Carry out the decisions** button (決定事項を実行する) in the window. Saying "yes" or "OK" out loud does not start anything.
   - When Claude's reply contains a line that says **Summary** (まとめ in Japanese, सारांश in Hindi) followed by numbered lines, those lines go into the window's decision box. You can edit them before pressing the button; the work then starts with what is in the box.
   - Press **That's not it** (ちがう) to have Claude ask you again.
+- **Fixed read-only checks** (the tool `mcp__aichan-koe__check`): Claude can look at another machine (for example its version, or whether a service answers) by naming a check from your own table. Claude cannot change what a check runs, and the tool also works while a voice request waits for the button. See [Fixed read-only checks](#fixed-read-only-checks).
 - **Later memo** (あとでメモ, the tool `mcp__aichan-koe__memo`): when Claude cannot take on a request right now, it writes it down and the memo is listed in the window. Claude removes each memo itself when it is done.
 - **Lip sync with the call audio (macOS only).**
   - Set the Claude app's call output to a **Multi-Output Device** (made in Audio MIDI Setup, combining your speakers and BlackHole 2ch). The call audio then also goes to BlackHole 2ch.
@@ -39,6 +42,7 @@ Version: 0.16.0
 - `/aichan-koe`: also opens the window (the old name, kept so it keeps working).
 - `/aichan-koko`: always open the window automatically in this conversation (*koko* means "here"). The setting carries over when you clear the conversation and a new one starts.
 - `/aichan-lang ja`, `/aichan-lang en`, `/aichan-lang hi`: choose the window language. Type `/aichan-lang` alone to see the current language.
+- `/aichan-call 180`: set the voice call time limit in minutes (1 to 600; 180 at first). Type `/aichan-call` alone to see the current limit.
 
 ## Choosing the window language
 
@@ -55,6 +59,34 @@ The window can show its words in three languages. Japanese is the default, so no
 - You can also type the language name, for example `/aichan-lang English` or `/aichan-lang हिन्दी`.
 - The language Claude itself answers in does not change. Claude answers in the language you talk to it in.
 - The Hindi words were translated by Claude and then checked by another AI (Gemma 4).
+
+## Fixed read-only checks
+
+The tool `mcp__aichan-koe__check` runs only the checks written in your own table, `~/.claude/aichan-koe/checks.json`. The table stays outside the mod folder, so the names and addresses of your machines are never part of the mod. `checks.example.json` shows the format.
+
+- Each check has a `host` (an ssh host from `~/.ssh/config`, or `user@address`), the command to `run` there, an optional `key` (an ssh key file) and an optional `about` line.
+- Claude passes only the name of a check. Called without a name, or with `list`, the tool lists the names.
+- The command runs through ssh directly, without a local shell: no password prompts (`BatchMode`), no forwarding, stopped after 15 seconds, and at most 2000 characters of the answer are returned.
+- `quiet` (optional): checks whose names start with `match` are not run during the listed `hours` (`"HH:MM-HH:MM"`, in the time of `utcOffset` if it is given); the tool answers with `say` instead.
+- A check is never run when its host, or the address the host resolves to, contains `cp2p`, or when it resolves to the same address as the ssh host `cp2p`. That is the author's production server; change `NEVER_RE` in `hooks/check.ts` for your own.
+- Editing the table is an ordinary file edit, so while a voice request waits, it is blocked until you press the button like any other write.
+
+## Call time left
+
+The window cannot read when a call started or how long the app lets it run, so it counts for itself:
+
+- The call starts when words first arrive by voice after more than 20 minutes without any (or for the first time). While call audio is heard on BlackHole 2ch, the call counts as still going.
+- The limit is 180 minutes at first. Change it with `/aichan-call 180` (1 to 600 minutes); `/aichan-call` alone shows the current limit. Set it to the limit of your own app or plan.
+- The gauge goes down every 30 seconds. It turns yellow with 10 minutes left and red with 1 minute left, and a red line says when the limit has passed.
+- If you call again (for example after the call was cut off), press "Restart the call timer" to count from now.
+- After more than 20 minutes without any voice, the gauge disappears. The start time is kept across conversations, so clearing the conversation during a call does not reset it.
+
+## Counting compactions
+
+- The count goes up by one each time the main conversation is really compacted (`/compact`, or the automatic summary). Summaries prepared ahead of time, compactions that were stopped, and compactions of helper agents are not counted.
+- The count is kept per conversation, so it survives restarting the app. `/clear` starts a new conversation, so the count starts again from 0. Resuming an older conversation shows that conversation's own count.
+- The first time the mod sees a conversation, it counts the compactions already in that conversation's transcript file, so compactions from before the mod was installed are included.
+- After more than 10 compactions, the window shows a red warning, and the next message to Claude carries a note (once) asking Claude to write a hand-over note and to tell you when it is ready, so that you can clear the conversation. Claude does not clear it.
 
 ## Requirements
 
@@ -79,6 +111,8 @@ The type definitions (`.claude-plugin/types/`) are generated by the app's mod to
 
 - `hooks/register.tsx`: the main code (window, decision box, memos, gauges, lip sync)
 - `hooks/lang.ts`: the words of the window in Japanese, English, and Hindi
+- `hooks/check.ts`: the fixed read-only checks (`mcp__aichan-koe__check`)
+- `checks.example.json`: an example of the check table
 - `hooks/readonly.ts`: tells read-only commands and browser actions apart from the rest
 - `hooks/pics.ts`: the five faces shown in the window (SVG, generated by `tools/draw.py`)
 - `assets/`: the window's pictures (SVG, plus PNG for text-only surfaces)

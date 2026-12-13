@@ -15,6 +15,10 @@ export type Week = { percent?: number; resetsAt?: string; at?: string }
 export type EarView = { state: 'off' | 'wait' | 'talk' | 'fail'; note: string; at: string; heard: boolean }
 // 窓の言葉（0.16.0）：ja 日本語（初め）・en 英語・hi ヒンディー語。/aichan-lang で選ぶ
 export type Lang = 'ja' | 'en' | 'hi'
+// 圧縮の回数（0.17.0）：n はこの会話が圧縮（自動の要約・/compact）された回数
+export type Squeeze = { n: number }
+// 通話の残り時間（0.17.0）：start は通話の始まり・last は最後に声の言葉が届いた時刻（どちらもミリ秒・0 は通話なし）・limit は上限（分）・at は描いた時刻
+export type CallView = { start: number; last: number; limit: number; at: number }
 
 declare module 'claude-code' {
   interface PluginState {
@@ -27,6 +31,8 @@ declare module 'claude-code' {
       mouth: boolean
       ear: Shaped<EarView>
       lang: Shaped<Lang>
+      squeeze: Shaped<Squeeze>
+      call: Shaped<CallView>
     }
   }
 }

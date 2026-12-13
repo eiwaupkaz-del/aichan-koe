@@ -3,7 +3,8 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, SessionRateLimit } from 'claude-code'
 
-import type { EarView, Lang, Listen, Memo, Mood, Room, Step, View, Week } from '../types'
+import type { CallView, EarView, Lang, Listen, Memo, Mood, Room, Squeeze, Step, View, Week } from '../types'
+import { runCheck, tableNames } from './check'
 import { NAME, WORDS, restate, toLang } from './lang'
 import type { Words } from './lang'
 import { SVG } from './pics'
@@ -48,6 +49,7 @@ async function registerCommands($: Dollar): Promise<void> {
   await $.command.register({ name: 'aichan-koe', description: t.koeDesc })
   await $.command.register({ name: 'aichan-koko', description: t.kokoDesc })
   await $.command.register({ name: 'aichan-lang', description: t.langDesc, argumentHint: 'ja | en | hi' })
+  await $.command.register({ name: 'aichan-call', description: t.callDesc, argumentHint: '180' })
 }
 
 // 形を変えたら 'view-2' などに上げる（前の版がしまった値を読まないため）
@@ -72,6 +74,20 @@ const WARN_LEFT = 20
 // あとでメモ（12/12 決定：書くのは Claude Code・済んだら自分で消す）
 const memo = atom({ plugin: 'aichan-koe', key: 'memo' } as const, [] as Memo[], { shape: 'memo-1' })
 const MEMO_TOOL = 'mcp__aichan-koe__memo'
+// 確かめ専用の道具（0.17.0・12/13 企画会議の決定）：表の名前だけで、決まった形の読むだけの確かめを動かす（hooks/check.ts）
+const CHECK_TOOL = 'mcp__aichan-koe__check'
+// 圧縮の回数（0.17.0・12/13 企画会議の決定）：10回を超えたら窓に「そろそろクリアを」を出し、Claude に引き継ぎ書を頼む。
+// 数えるのは本体の会話の圧縮（/compact・自動の要約）が本当にできたとき。会話の番号ごとに $.store の 'compacts' に残す（クリアで番号が変わると 0 から）
+const squeeze = atom({ plugin: 'aichan-koe', key: 'squeeze' } as const, { n: 0 } as Squeeze, { shape: 'squeeze-1' })
+const SQUEEZE_LIMIT = 10
+const SQUEEZE_KEEP = 100
+// 通話の残り時間（0.17.0・12/13 企画会議の決定：案A）。窓は通話の始まりと上限をじかには知れないので、
+// 声の言葉が20分より長いすき間のあとに届いた時刻を始まりとし、上限は /aichan-call で決める（初めは180分）。
+// 通話はクリアのあとも続くので、会話ごとの値でなく $.store の 'call'（始まりと最後の声の時刻）に残す。残り10分で黄色、1分で赤
+const CALL_GAP_MS = 20 * 60 * 1000
+const CALL_LIMIT_MIN = 180
+const CALL_TICK_MS = 30 * 1000
+const callView = atom({ plugin: 'aichan-koe', key: 'call' } as const, { start: 0, last: 0, limit: CALL_LIMIT_MIN, at: 0 } as CallView, { shape: 'call-1' })
 // 今週の使用量（12/12 夜 企画会議の決定：窓のいちばん上にゲージと％とリセットの日時・30分ごとに読む）。
 // /usage の「今週」と同じ、プランの7日の枠（rateLimits の seven_day）
 const week = atom({ plugin: 'aichan-koe', key: 'week' } as const, {} as Week, { shape: 'week-1' })
@@ -191,6 +207,10 @@ function listenCall($: Dollar): void {
               quietFrames = 0
               // 声が聞こえている間は、通話中として数え続ける
               callUntil = Math.max(callUntil, Date.now() + CALL_QUIET_MS)
+              if (Date.now() - aliveAt > 60 * 1000) {
+                aliveAt = Date.now()
+                void keepCall($)
+              }
               await mouthOn($)
             } else {
               quietFrames++
@@ -264,6 +284,7 @@ const FREE = new Set([
   'mcp__ccd_turn__update_plan',
   'mcp__ccd_turn__wrap_up',
   'mcp__aichan-koe__memo',
+  'mcp__aichan-koe__check',
 ])
 // MCP の道具は、つなぎ先の番号（mcp__番号__）がちがっても、名前の終わりで見分ける（読むだけのものだけ）
 const READ_ONLY = new Set([
@@ -429,6 +450,7 @@ function doingOf(name: string, a: Record<string, unknown>): string | undefined {
       return W().send
   }
   if (name === 'mcp__ccd_turn__wrap_up') return W().wrap
+  if (name === CHECK_TOOL) return W().checking(s('name') || 'list')
   if (name.startsWith('mcp__ccd_')) return undefined
   if (name.includes('Claude_Browser') || name.includes('claude-in-chrome')) return W().browser
   if (name.includes('cp2p')) return W().cp2p
@@ -607,6 +629,176 @@ async function myId($: Dollar): Promise<string | undefined> {
   return undefined
 }
 
+// 家のフォルダ（確かめの表 ~/.claude/aichan-koe/checks.json の置き場）。printenv で読み、だめなら記録のファイルの場所から読む
+let home: string | undefined
+async function homeDir($: Dollar): Promise<string> {
+  if (home !== undefined) return home
+  try {
+    const h = (await $.process.run(['/usr/bin/printenv', 'HOME'], { timeoutMs: 3000 })).stdout.trim()
+    if (h.startsWith('/')) {
+      home = h
+      return h
+    }
+  } catch {
+    // 下の読み方へ
+  }
+  try {
+    const p = (await $.session.info()).transcriptPath
+    const i = p.indexOf('/.claude/')
+    if (i > 0) {
+      home = p.slice(0, i)
+      return home
+    }
+  } catch {
+    // 読めない
+  }
+
+  return ''
+}
+
+// 圧縮の回数（会話の番号ごと）。新しい SQUEEZE_KEEP 件だけ残す
+type Compacts = Record<string, { n: number; t: number }>
+let squeezeNote: number | undefined
+
+async function loadCompacts($: Dollar): Promise<Compacts> {
+  const x = await $.store.get('compacts')
+
+  return typeof x === 'object' && x !== null && !Array.isArray(x) ? (x as Compacts) : {}
+}
+
+async function saveCount($: Dollar, id: string, n: number): Promise<void> {
+  const all = await loadCompacts($)
+  all[id] = { n, t: Date.now() }
+  const keep = Object.entries(all)
+    .sort((a, b) => b[1].t - a[1].t)
+    .slice(0, SQUEEZE_KEEP)
+  await $.store.set('compacts', Object.fromEntries(keep))
+}
+
+// 記録のファイルの圧縮の印（compact_boundary の行）を数える。mod を入れる前の圧縮も数えるため、会話ごとに最初の1回だけ
+const BOUNDARY = '"subtype":"compact_boundary"'
+const CHUNK = 4 * 1024 * 1024
+async function countInTranscript($: Dollar): Promise<number> {
+  const path = (await $.session.info()).transcriptPath
+  if (path === '') return 0
+  const { size } = await $.fs.stat(path)
+  let n = 0
+  let carry = ''
+  for (let off = 0; off < size; off += CHUNK) {
+    const buf = carry + (await $.fs.read(path, { offset: off, length: CHUNK }))
+    for (let i = buf.indexOf(BOUNDARY); i >= 0; i = buf.indexOf(BOUNDARY, i + BOUNDARY.length)) n++
+    // 区切りにまたがった印も数える（のこす長さは印より1字短いので、同じ印を2回数えない）
+    carry = buf.slice(-(BOUNDARY.length - 1))
+  }
+
+  return n
+}
+
+async function loadSqueeze($: Dollar): Promise<void> {
+  try {
+    const id = await myId($)
+    if (id === undefined) return
+    let n = (await loadCompacts($))[id]?.n
+    if (n === undefined) {
+      n = await countInTranscript($).catch(() => 0)
+      await saveCount($, id, n)
+    }
+    const got = n
+    await update($, squeeze, (): Squeeze => ({ n: got }))
+  } catch {
+    // 数えられないときは、今の数のまま
+  }
+}
+
+async function addSqueeze($: Dollar): Promise<void> {
+  const n = (await read($, squeeze)).n + 1
+  await update($, squeeze, (): Squeeze => ({ n }))
+  const id = await myId($)
+  if (id !== undefined) await saveCount($, id, n).catch(() => undefined)
+  if (n > SQUEEZE_LIMIT) {
+    // 次のお願いのときに1回だけ、Claude に引き継ぎ書を頼む
+    squeezeNote = n
+    $.ui.toast(W().squeezeToast(n))
+  }
+}
+
+// 通話の始まりと最後の声の時刻（$.store の 'call'）と、上限（$.store の 'callLimit'・分）
+async function readCall($: Dollar): Promise<{ start: number; last: number }> {
+  const x = (await $.store.get('call')) as { start?: unknown; last?: unknown } | undefined
+  if (typeof x === 'object' && x !== null && typeof x.start === 'number' && typeof x.last === 'number') return { start: x.start, last: x.last }
+
+  return { start: 0, last: 0 }
+}
+
+async function readLimit($: Dollar): Promise<number> {
+  const x = await $.store.get('callLimit')
+
+  return typeof x === 'number' && Number.isInteger(x) && x >= 1 && x <= 600 ? x : CALL_LIMIT_MIN
+}
+
+async function showCall($: Dollar): Promise<void> {
+  try {
+    const c = await readCall($)
+    const limit = await readLimit($)
+    const at = await $.clock.now()
+    await update($, callView, (): CallView => ({ ...c, limit, at }))
+  } catch {
+    // 読めないときは今の表示のまま
+  }
+}
+
+// 通話の言葉が届いた：20分より長いすき間のあと（またははじめて）なら、そこを始まりにする
+async function heardCall($: Dollar): Promise<void> {
+  try {
+    const now = await $.clock.now()
+    const c = await readCall($)
+    const start = c.start === 0 || now - c.last > CALL_GAP_MS ? now : c.start
+    await $.store.set('call', { start, last: now })
+    await showCall($)
+  } catch {
+    // 数えられなくても、声のお願いは止めない
+  }
+}
+
+// 通話の声（BlackHole 2ch）が聞こえている間は、通話が続いているとして、最後の時刻を1分ごとに進める（始まりは変えない・通話でないときは何もしない）
+let aliveAt = 0
+async function keepCall($: Dollar): Promise<void> {
+  try {
+    const now = await $.clock.now()
+    const c = await readCall($)
+    if (c.start === 0 || now - c.last > CALL_GAP_MS) return
+    await $.store.set('call', { start: c.start, last: now })
+  } catch {
+    // 次の声でまた
+  }
+}
+
+// 窓の「通話をはじめから」：かけ直したときに、いまから数え直す
+async function restartCall($: Dollar): Promise<void> {
+  try {
+    const now = await $.clock.now()
+    await $.store.set('call', { start: now, last: now })
+    await showCall($)
+  } catch {
+    // 次の声でまた数える
+  }
+}
+
+// 通話の間は30秒ごとに窓を描き直す（残りの分を減らすため・20分声が来なければ1回描き直して消す）。通話でないときは何もしない
+async function tickCall($: Dollar): Promise<void> {
+  try {
+    const c = await read($, callView)
+    const now = await $.clock.now()
+    if (c.last > 0 && c.at - c.last < CALL_GAP_MS) await update($, callView, (x): CallView => ({ ...x, at: now }))
+  } catch {
+    // 次の30秒でまた
+  }
+}
+
+function hhmm(ms: number): string {
+  return new Date(ms).toTimeString().slice(0, 5)
+}
+
 // 企画会議の会話をクリアすると、会話の番号が変わる。覚えた番号（home）を新しい番号に引きつぎ、窓を開く（12/12 夜 企画会議の決定）
 const MOVE_MS = 30 * 60 * 1000
 let moving: { from: string; at: number } | undefined
@@ -625,6 +817,9 @@ async function follow($: Dollar, from: string, to: string): Promise<void> {
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
+    // 通話の途中でクリアしたとき・読み直したときも、通話の残りを出し続ける（道具の登録が失敗しても動くように先に始める）
+    $.clock.every(CALL_TICK_MS, () => void tickCall($))
+    void showCall($)
     await loadLang($)
     await registerCommands($)
     const t = W()
@@ -642,6 +837,20 @@ export const register: Register = on => {
       },
       isDeferred: false,
     })
+    // 確かめの道具の説明に、表にある名前を足す（表がなければ説明だけ）
+    const names = await tableNames($, await homeDir($))
+    await $.tool.register({
+      name: 'check',
+      description: names.length > 0 ? `${t.checkDesc} ${t.checkNames(names.join(', '))}` : t.checkDesc,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          name: { type: 'string', description: t.checkNameDesc },
+        },
+      },
+      isDeferred: false,
+    })
+    void loadSqueeze($)
     // 窓が自動で開くのは、/aichan-koko で決めた会話（企画会議）だけ（12/12 決定）。ほかは /aichan か、声のお願いが来たときに開く
     try {
       const home = await $.store.get('home')
@@ -677,6 +886,28 @@ export const register: Register = on => {
     return { result: list.length === 0 ? W().memoNone : list.map(m => W().memoItem(m)).join('\n') }
   })
 
+  on('tool.run', { tool: CHECK_TOOL }, async ($, e) => {
+    const a = e as unknown as { name?: unknown }
+    const name = typeof a.name === 'string' ? a.name : undefined
+
+    return { result: await runCheck($, W(), await homeDir($), name, Date.now()) }
+  })
+
+  // 圧縮の回数：本体の会話の圧縮が本当にできたときだけ +1（前もって作るだけの precompute と、止められた圧縮は数えない）。
+  // next(e) のあとでまちがいを外へ出すと圧縮がもう一度動くので、このフックは投げない
+  on('session.compact', async ($, e, next) => {
+    const done = await next(e)
+    if (e.agentId === undefined && e.trigger !== 'precompute' && done.skip === undefined) {
+      try {
+        await addSqueeze($)
+      } catch {
+        // 数えられなくても圧縮は止めない
+      }
+    }
+
+    return done
+  })
+
   on('session.measure', async ($, e, next) => {
     await measure($, e.context)
     await measureWeek($, e.rateLimits)
@@ -699,6 +930,8 @@ export const register: Register = on => {
     const done = await next(e)
     const fresh = e.id === undefined && (e.messages === undefined || e.messages.length === 0)
     if (fresh && before !== undefined && typeof done.id === 'string') await follow($, before, done.id)
+    void loadSqueeze($)
+    void showCall($)
 
     return done
   }).catch(($, e, next) => next(e))
@@ -737,6 +970,19 @@ export const register: Register = on => {
     return { text: W().langSet }
   })
 
+  // 通話の上限の長さ（分）を決める（0.17.0）。/aichan-call 180。数なしで、いまの長さを出す
+  on('command.run', { command: 'aichan-call' }, async ($, e) => {
+    await syncLang($)
+    const raw = (e.args ?? '').trim()
+    if (raw === '') return { text: W().callNow(await readLimit($)) }
+    const n = Number(raw.replace(/分|minutes?|mins?|मिनट/gi, '').trim())
+    if (!Number.isInteger(n) || n < 1 || n > 600) return { text: W().callBad }
+    await $.store.set('callLimit', n)
+    await showCall($)
+
+    return { text: W().callSet(n) }
+  })
+
   // 読み上げは 12/13 に外した（Claude と通話で直接話すため）。コマンドは窓を開くだけにする
   on('command.run', { command: 'aichan-koe' }, async $ => {
     await $.ui.open({ id: PANE, title: W().title })
@@ -745,7 +991,10 @@ export const register: Register = on => {
   })
 
   // 使う人が話しかけたら、読んでいる途中の声は止める
-  on('prompt.submit', async ($, e, next) => {
+  on('prompt.submit', async ($, e0, next) => {
+    const sq = squeezeNote
+    squeezeNote = undefined
+    const e = sq === undefined ? e0 : { ...e0, context: [...(e0.context ?? []), W().squeezeNote(sq)] }
     const kind = e.origin.kind
     const voice = PERSON.has(kind) && fromCall(e.text)
     await trace($, e, voice)
@@ -763,6 +1012,8 @@ export const register: Register = on => {
     const body = bare(e.text)
     const l = await read($, listen)
     if (voice) {
+      // 通話の残り時間を数える（0.17.0）
+      await heardCall($)
       callUntil = Date.now() + CALL_QUIET_MS
       // 通話の声（BlackHole 2ch）に合わせて口を動かすため、通話の間だけ聞く
       listenCall($)
@@ -796,7 +1047,8 @@ export const register: Register = on => {
     const name: string = e.tool
     const a = e as unknown as Record<string, unknown>
     if (!isFree(name) && !readOnlyCall(name, a) && (await read($, listen)).gate !== '') {
-      return { deny: W().deny }
+      const ssh = name === 'Bash' && typeof a.command === 'string' && /(^|[\s;|&(])ssh\s/.test(a.command)
+      return { deny: ssh ? `${W().deny}${lang === 'ja' ? '' : ' '}${W().denySsh}` : W().deny }
     }
     if (name === 'mcp__ccd_turn__update_plan') {
       await update($, view, (v): View => ({ ...v, plan: nextPlan(v.plan, a) }))
@@ -857,6 +1109,14 @@ export const register: Register = on => {
     const face: Mood = e2.state === 'talk' ? 'talking' : v.mood
     const pic = await picture($, face, Svg !== undefined ? 'svg' : 'png', face === 'talking' && !open)
     const r = await read($, room)
+    const sq = await read($, squeeze)
+    const call = await read($, callView)
+    // 描くときは時計を読まない（描いた時刻 at は、声・ボタン・30秒ごとの見直しで進める）
+    const nowMs = call.at
+    const callOn = call.last > 0 && nowMs - call.last < CALL_GAP_MS
+    const callLeft = Math.ceil((call.limit * 60000 - (nowMs - call.start)) / 60000)
+    const callShown = Math.max(0, Math.min(call.limit, callLeft))
+    const callColor = callLeft <= 1 ? 'red' : callLeft <= 10 ? 'yellow' : undefined
     const w = await read($, week)
     const memos = await read($, memo)
     const Progress = 'Progress' in els ? els.Progress : undefined
@@ -868,6 +1128,32 @@ export const register: Register = on => {
 
     return (
       <Box flexDirection="column" gap={1}>
+        {callOn && Progress !== undefined && (
+          <Progress
+            label={t.callLabel}
+            value={callShown}
+            max={call.limit}
+            valueText={t.callLeft(callShown, call.limit)}
+            color={callColor}
+          />
+        )}
+        {callOn && Progress === undefined && <Text color={callColor}>{t.callLine(callShown, call.limit)}</Text>}
+        {callOn && <Text dimColor>{t.callSince(hhmm(call.start))}</Text>}
+        {callOn && callLeft <= 1 && callLeft > 0 && (
+          <Text bold color="red">
+            {t.callSoon}
+          </Text>
+        )}
+        {callOn && callLeft <= 0 && (
+          <Text bold color="red">
+            {t.callOver}
+          </Text>
+        )}
+        {callOn && (
+          <Box flexDirection="row" gap={1}>
+            <Button key="call-restart" label={t.callRestart} onPress={() => void restartCall($)} />
+          </Box>
+        )}
         {w.percent !== undefined && Progress !== undefined && (
           <Progress
             label={t.weekLabel}
@@ -899,6 +1185,12 @@ export const register: Register = on => {
         {r.left !== undefined && r.left < WARN_LEFT && (
           <Text bold color="red">
             {t.roomWarn(WARN_LEFT)}
+          </Text>
+        )}
+        <Text dimColor={sq.n <= SQUEEZE_LIMIT}>{t.squeezeLine(sq.n)}</Text>
+        {sq.n > SQUEEZE_LIMIT && (
+          <Text bold color="red">
+            {t.squeezeWarn(sq.n)}
           </Text>
         )}
         {pic !== undefined && Svg !== undefined && <Svg source={pic} width={240} alt={t.alt} />}
