@@ -3,16 +3,52 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, SessionRateLimit } from 'claude-code'
 
-import type { EarView, Listen, Memo, Mood, Room, Step, View, Week } from '../types'
+import type { EarView, Lang, Listen, Memo, Mood, Room, Step, View, Week } from '../types'
+import { NAME, WORDS, restate, toLang } from './lang'
+import type { Words } from './lang'
 import { SVG } from './pics'
 import { READ_SKILLS, readOnlyBrowser, readOnlyCommand } from './readonly'
 
 type Dollar = EngineInterface
 
 const PANE = 'aichan'
-const TITLE = '愛ちゃん'
-const WAITING = 'お話を待っています'
-const START: View = { mood: 'idle', doing: WAITING, said: '', plan: [] }
+const START: View = { mood: 'idle', doing: WORDS.ja.waiting, said: '', plan: [] }
+
+// 窓の言葉（0.16.0・12/13 企画会議の決定）。初めは日本語。/aichan-lang で選び、$.store の 'lang' に残す。
+// lang はこの会話の係が使う言葉、langView は窓を描き直すための値（言葉を変えたら窓もすぐ変わる）
+let lang: Lang = 'ja'
+const langView = atom({ plugin: 'aichan-koe', key: 'lang' } as const, 'ja' as Lang, { shape: 'lang-1' })
+function W(): Words {
+  return WORDS[lang]
+}
+
+// $.store の言葉を読み、ちがっていたら合わせる（ほかの会話で変えた言葉も、次のお願いから同じになる）
+async function loadLang($: Dollar): Promise<boolean> {
+  try {
+    const want = toLang(await $.store.get('lang')) ?? 'ja'
+    const shown = await read($, langView)
+    if (want === lang && shown === want) return false
+    lang = want
+    await update($, langView, (): Lang => want)
+    return true
+  } catch {
+    // 読めないときは今の言葉のまま
+    return false
+  }
+}
+
+async function syncLang($: Dollar): Promise<void> {
+  if (await loadLang($)) await registerCommands($).catch(() => undefined)
+}
+
+// コマンドの説明も窓の言葉で出す（同じ名前で出し直すと、説明が入れかわる）
+async function registerCommands($: Dollar): Promise<void> {
+  const t = W()
+  await $.command.register({ name: 'aichan', description: t.openDesc })
+  await $.command.register({ name: 'aichan-koe', description: t.koeDesc })
+  await $.command.register({ name: 'aichan-koko', description: t.kokoDesc })
+  await $.command.register({ name: 'aichan-lang', description: t.langDesc, argumentHint: 'ja | en | hi' })
+}
 
 // 形を変えたら 'view-2' などに上げる（前の版がしまった値を読まないため）
 const view = atom({ plugin: 'aichan-koe', key: 'view' } as const, START, { shape: 'view-1' })
@@ -41,7 +77,6 @@ const MEMO_TOOL = 'mcp__aichan-koe__memo'
 const week = atom({ plugin: 'aichan-koe', key: 'week' } as const, {} as Week, { shape: 'week-1' })
 const WEEK_EVERY_MS = 30 * 60 * 1000
 const DAY_MS = 24 * 60 * 60 * 1000
-const WEEKDAY = ['日', '月', '火', '水', '木', '金', '土']
 // 読み上げの間、口を開けた絵（talking）と閉じた絵（talking2）を交互に出す（12/12 決定）
 const mouth = atom({ plugin: 'aichan-koe', key: 'mouth' } as const, true)
 const FLAP_MS = 220
@@ -133,7 +168,7 @@ function listenCall($: Dollar): void {
   ear = stream
   quietFrames = 0
   void update($, earView, (): EarView => ({ state: 'wait', note: '', at: clock(), heard: false }))
-  void earLog($, `聞き始めました（${EAR_IN}）`)
+  void earLog($, W().earLogStart(EAR_IN))
   void (async () => {
     let heard = false
     let errText = ''
@@ -177,12 +212,12 @@ function listenCall($: Dollar): void {
       try {
         await mouthOff($)
         if (!heard) {
-          const note = (errText.trim() || why || '音を聞く係（ffmpeg）がすぐ止まりました').replace(/\s+/g, ' ').slice(0, 160)
+          const note = (errText.trim() || why || W().earStopped).replace(/\s+/g, ' ').slice(0, 160)
           await update($, earView, (): EarView => ({ state: 'fail', note, at: clock(), heard: false }))
-          await earLog($, `聞けませんでした：${note}`)
+          await earLog($, W().earLogFail(note))
         } else {
           await update($, earView, (x): EarView => ({ ...x, state: 'off', at: clock() }))
-          await earLog($, '通話の声が15分来なかったので、聞くのをやめました')
+          await earLog($, W().earLogOff)
         }
       } catch {
         // 次の声のお願いでまた聞く
@@ -305,18 +340,8 @@ function isFree(name: string): boolean {
 
   return READ_ONLY.has(name.split('__').pop() ?? '')
 }
-const RULE = [
-  '【愛ちゃんの窓（aichan-koe）より】このお願いは声で届きました。聞きまちがいがあるかもしれません。',
-  '読むだけのお願い（ファイルを読む・探す、CP2P の DM やルームを読む、係の様子を見る、Web のページを読む）は、確認なしでそのまま進めてください（読む道具は止めていません。決定欄にも入れません）。',
-  'ファイルを書く・直す、コマンドを動かす、送る・投稿する、設定を変える、ほかの会話に指示を出すお願い（迷うものもこちら）は、始める前に、返事の1行目のすぐあとの段落で、分かったことを短く言い直して「これでよいですか？」と聞いてください。',
-  'そして返事の中に「まとめ」とだけ書いた行を置き、その下に、ここまでの話で決めることを「1. …」「2. …」と番号つきで、毎回全部書いてください（前のまとめに足したり直したりした全部・1つの番号は1行で）。',
-  'このまとめは愛ちゃんの窓の「決定欄」に入ります。作業を始めるのは、使う人が窓の「決定事項を実行する」ボタンを押したときだけです（声の「はい」「オッケー」では始めません）。',
-  'それまで、書く・動かす・送る道具は止められています。質問やおしゃべりには、そのまま答えてかまいません。',
-  '通話の記録に、まだこちらへ届いていないお願い（通話の Claude が「あとでもう一度」と預かったものなど）があれば、あとでメモの道具（mcp__aichan-koe__memo）に書いてください（この道具は待つ間も使えます）。',
-].join('')
 
-const MIDWAY =
-  '【愛ちゃんの窓（aichan-koe）より】作業の途中に、声の言葉が届きました。聞きまちがいがあるかもしれません。今の作業は続けてかまいませんが、この言葉に新しいお願いがあり、いますぐ受けられないときは、あとでメモの道具（mcp__aichan-koe__memo）に書いて、今の作業が終わってから言い直し、「まとめ」の番号つきの行で決定欄に入れて、使う人が「決定事項を実行する」を押すのを待ってください。'
+// 声のお願いの案内（RULE）・作業の途中の声の案内（MIDWAY）・止めるときの文は、窓の言葉で渡す（hooks/lang.ts）
 // 話のまとめを決定欄に入れたか
 let summaryInField = false
 // 声の通話から言葉が届いたら、しばらく愛ちゃんは読まない（通話のマイクに入るため）
@@ -328,7 +353,8 @@ const PERSON = new Set(['composer', 'sdk', 'bridge'])
 // 返事の1行目のあとの段落（言い直し）を、入力欄に入れる文にする
 function listed(answer: string): string {
   const lines = answer.split('\n').map(x => x.trim())
-  const at = lines.findIndex(x => /^(\*\*)?(まとめ|決まったこと)(\*\*)?[：:]?$/.test(x))
+  // 0.16.0：英語の「Summary」・ヒンディー語の「सारांश」も見る（窓の言葉を変えたとき）
+  const at = lines.findIndex(x => /^(\*\*)?(まとめ|決まったこと|Summary|सारांश)(\*\*)?[：:]?$/i.test(x))
   if (at < 0) return ''
   const out: string[] = []
   const raw = answer.split('\n')
@@ -339,7 +365,7 @@ function listed(answer: string): string {
     const indented = /^\s+/.test(raw[at + 1 + n] ?? '')
     const sub = /^[-・*]\s*(.+)$/.exec(x)
     if (m === null && sub !== null && indented && out.length > 0) {
-      out[out.length - 1] = `${out[out.length - 1]}（${plain(sub[1] ?? '')}）`
+      out[out.length - 1] = `${out[out.length - 1]}${W().po}${plain(sub[1] ?? '')}${W().pc}`
       continue
     }
     if (m === null) break
@@ -379,35 +405,35 @@ function doingOf(name: string, a: Record<string, unknown>): string | undefined {
   const s = (k: string): string => (typeof a[k] === 'string' ? (a[k] as string) : '')
   switch (name) {
     case 'Bash':
-      return s('description') || 'コマンドを動かしています'
+      return s('description') || W().cmd
     case 'Read':
-      return `ファイルを読んでいます：${base(s('file_path'))}`
+      return W().read(base(s('file_path')))
     case 'Edit':
     case 'Write':
     case 'NotebookEdit':
-      return `ファイルを書いています：${base(s('file_path') || s('notebook_path'))}`
+      return W().write(base(s('file_path') || s('notebook_path')))
     case 'Grep':
     case 'Glob':
-      return 'ファイルを探しています'
+      return W().find
     case 'WebSearch':
     case 'WebFetch':
-      return 'ネットで調べています'
+      return W().web
     case 'Agent':
-      return '手伝いの係に頼んでいます'
+      return W().agent
     case 'AskUserQuestion':
-      return '使う人に質問しています'
+      return W().ask
     case 'ToolSearch':
     case 'Skill':
-      return '道具を用意しています'
+      return W().tools
     case 'SendMessage':
-      return 'ほかの会話に知らせています'
+      return W().send
   }
-  if (name === 'mcp__ccd_turn__wrap_up') return 'まとめています'
+  if (name === 'mcp__ccd_turn__wrap_up') return W().wrap
   if (name.startsWith('mcp__ccd_')) return undefined
-  if (name.includes('Claude_Browser') || name.includes('claude-in-chrome')) return 'ブラウザーで見ています'
-  if (name.includes('cp2p')) return 'CP2P を見ています'
+  if (name.includes('Claude_Browser') || name.includes('claude-in-chrome')) return W().browser
+  if (name.includes('cp2p')) return W().cp2p
 
-  return '作業しています'
+  return W().work
 }
 
 function nextPlan(plan: Step[], a: Record<string, unknown>): Step[] {
@@ -478,7 +504,7 @@ async function measure($: Dollar, ctx: { tokens?: number; window: number }): Pro
   await update($, room, (): Room => ({ left, tokens: ctx.tokens, limit }))
   if (left < WARN_LEFT && !warned) {
     warned = true
-    $.ui.toast(`会話の残りが ${left}% です。引き継ぎ書を書いてクリアしましょう`)
+    $.ui.toast(W().toastLeft(left))
   }
   if (left >= WARN_LEFT) warned = false
 }
@@ -498,14 +524,13 @@ function readWeek($: Dollar): void {
 }
 
 // リセットの日時を「12/19（土）5:00」に、7日の枠の何日目かも出す
-function resetText(w: Week): string {
+function resetText(w: Week, t: Words): string {
   if (w.resetsAt === undefined) return ''
   const r = new Date(w.resetsAt)
   if (Number.isNaN(r.getTime())) return ''
-  const hm = `${r.getHours()}:${String(r.getMinutes()).padStart(2, '0')}`
   const day = Math.min(7, Math.max(1, Math.floor((Date.now() - (r.getTime() - 7 * DAY_MS)) / DAY_MS) + 1))
 
-  return `${r.getMonth() + 1}/${r.getDate()}（${WEEKDAY[r.getDay()] ?? ''}）${hm} にリセット・7日のうち${day}日目`
+  return t.reset(r, day)
 }
 
 async function memoAdd($: Dollar, text: string): Promise<Memo> {
@@ -531,13 +556,13 @@ async function send($: Dollar, text: string): Promise<void> {
   const l = await read($, listen)
   // 確かめ待ちのときに押したら、決定欄の中身で作業を始める（作業を始めるのは、このボタンだけ）
   if (l.gate !== '') {
-    await update($, listen, (x): Listen => ({ ...x, gate: '', draft: '', field: x.field + 1, note: '決定事項を実行します' }))
-    void submitAs($, `決定事項を実行してください：\n${t}`, '愛ちゃんの窓の「決定事項を実行する」を押した')
+    await update($, listen, (x): Listen => ({ ...x, gate: '', draft: '', field: x.field + 1, note: W().noteRun }))
+    void submitAs($, W().runText(t), W().runConsent)
     return
   }
-  await update($, listen, (x): Listen => ({ ...x, draft: '', field: x.field + 1, note: '送りました' }))
+  await update($, listen, (x): Listen => ({ ...x, draft: '', field: x.field + 1, note: W().noteSent }))
   // consent は、窓で押した・Enter を押したそのときに送るので、使う人の言葉として会話に入る
-  void submitAs($, t, '愛ちゃんの窓の決定欄から送った')
+  void submitAs($, t, W().sentConsent)
 }
 
 function submitAs($: Dollar, text: string, consent: string): Promise<void> {
@@ -548,7 +573,7 @@ function submitAs($: Dollar, text: string, consent: string): Promise<void> {
 }
 
 function wrong($: Dollar): void {
-  void submitAs($, 'ちがいます。もう一度、何をしたいかを短く聞いてください。', '愛ちゃんの窓の「ちがう」を押した')
+  void submitAs($, W().wrongText, W().wrongConsent)
 }
 
 // 見分けた結果を一時ファイルに残す（声の印がどう届くかを確かめるため・毎回上書き）
@@ -592,7 +617,7 @@ async function follow($: Dollar, from: string, to: string): Promise<void> {
     if (typeof home !== 'string' || home !== from || to === '' || to === from) return
     await $.store.set('home', to)
     moving = undefined
-    void $.ui.open({ id: PANE, title: TITLE }).catch(() => undefined)
+    void $.ui.open({ id: PANE, title: W().title }).catch(() => undefined)
   } catch {
     // 引きつげないときは、今までどおり /aichan-koko で決め直す
   }
@@ -600,30 +625,28 @@ async function follow($: Dollar, from: string, to: string): Promise<void> {
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
-    await $.command.register({ name: 'aichan', description: '愛ちゃんの窓を開く' })
-    await $.command.register({ name: 'aichan-koe', description: '愛ちゃんの窓を開く（読み上げは 12/13 に外した）' })
+    await loadLang($)
+    await registerCommands($)
+    const t = W()
     await $.tool.register({
       name: 'memo',
-      description:
-        '愛ちゃんの窓の「あとでメモ」。いますぐ受けられないお願いや、通話の記録に残っていてまだこちらへ届いていないお願いを書く（action: add, text）。' +
-        '済んだもの・いらなくなったものは自分で消す（action: remove, id）。action: list で今のメモを読む。確かめ待ちの間も使える。',
+      description: t.memoDesc,
       inputSchema: {
         type: 'object',
         properties: {
           action: { type: 'string', enum: ['add', 'remove', 'list'] },
-          text: { type: 'string', description: 'add のときのメモの文（短く・日本語）' },
-          id: { type: 'number', description: 'remove のときに消すメモの番号' },
+          text: { type: 'string', description: t.memoTextDesc },
+          id: { type: 'number', description: t.memoIdDesc },
         },
         required: ['action'],
       },
       isDeferred: false,
     })
-    await $.command.register({ name: 'aichan-koko', description: 'この会話で、愛ちゃんの窓をいつも自動で開く（企画会議用）' })
     // 窓が自動で開くのは、/aichan-koko で決めた会話（企画会議）だけ（12/12 決定）。ほかは /aichan か、声のお願いが来たときに開く
     try {
       const home = await $.store.get('home')
       const me = await myId($)
-      if (typeof home === 'string' && me !== undefined && home === me) void $.ui.open({ id: PANE, title: TITLE }).catch(() => undefined)
+      if (typeof home === 'string' && me !== undefined && home === me) void $.ui.open({ id: PANE, title: W().title }).catch(() => undefined)
     } catch {
       // 読めないときは開かない
     }
@@ -642,16 +665,16 @@ export const register: Register = on => {
     // 答えは文で返す（MCP の道具の答えは文か一覧でないと「形がちがう」で止まる・12/12 夜の直し）
     if (a.action === 'add' && typeof a.text === 'string' && a.text.trim() !== '') {
       const m = await memoAdd($, a.text.trim())
-      return { result: `メモ ${m.id} を書きました（${m.at}）：${m.text}` }
+      return { result: W().memoAdded(m) }
     }
     if (a.action === 'remove' && typeof a.id === 'number') {
       const id = a.id
       await update($, memo, (list): Memo[] => list.filter(m => m.id !== id))
-      return { result: `メモ ${id} を消しました` }
+      return { result: W().memoRemoved(id) }
     }
     const list = await read($, memo)
 
-    return { result: list.length === 0 ? 'メモはありません' : list.map(m => `${m.id}. ${m.text}（${m.at}）`).join('\n') }
+    return { result: list.length === 0 ? W().memoNone : list.map(m => W().memoItem(m)).join('\n') }
   })
 
   on('session.measure', async ($, e, next) => {
@@ -663,13 +686,11 @@ export const register: Register = on => {
 
   on('command.run', { command: 'aichan-koko' }, async $ => {
     const me = await myId($)
-    if (me === undefined) return { text: 'この会話の番号が読めませんでした。/aichan で開いてください。' }
+    if (me === undefined) return { text: W().kokoNoId }
     await $.store.set('home', me)
-    await $.ui.open({ id: PANE, title: TITLE })
+    await $.ui.open({ id: PANE, title: W().title })
 
-    return {
-      text: `この会話（番号 ${me.slice(0, 8)}）で、愛ちゃんの窓をいつも自動で開くようにしました（ほかの会話は /aichan で開きます）。`,
-    }
+    return { text: W().kokoSet(me.slice(0, 8)) }
   })
 
   // クリア（新しい空の会話にする）のときだけ引きつぐ。ほかの会話を開く（resume）・枝分かれ・巻き戻しでは引きつがない
@@ -697,16 +718,30 @@ export const register: Register = on => {
   }).catch(($, e, next) => next(e))
 
   on('command.run', { command: 'aichan' }, async $ => {
-    await $.ui.open({ id: PANE, title: TITLE })
+    await $.ui.open({ id: PANE, title: W().title })
 
-    return { text: '愛ちゃんの窓を開きました。' }
+    return { text: W().opened }
+  })
+
+  // 窓の言葉を選ぶ（0.16.0）。/aichan-lang ja・en・hi。言葉なしで打つと、いまの言葉と選び方を出す
+  on('command.run', { command: 'aichan-lang' }, async ($, e) => {
+    await syncLang($)
+    const want = toLang(e.args)
+    if (want === undefined) return { text: W().langNow(NAME[lang]) }
+    await $.store.set('lang', want)
+    lang = want
+    await update($, langView, (): Lang => want)
+    await registerCommands($).catch(() => undefined)
+    void $.ui.open({ id: PANE, title: W().title }).catch(() => undefined)
+
+    return { text: W().langSet }
   })
 
   // 読み上げは 12/13 に外した（Claude と通話で直接話すため）。コマンドは窓を開くだけにする
   on('command.run', { command: 'aichan-koe' }, async $ => {
-    await $.ui.open({ id: PANE, title: TITLE })
+    await $.ui.open({ id: PANE, title: W().title })
 
-    return { text: '読み上げは外しました（Claude との通話で話してください）。愛ちゃんの窓を開きました。' }
+    return { text: W().koeOpened }
   })
 
   // 使う人が話しかけたら、読んでいる途中の声は止める
@@ -716,6 +751,7 @@ export const register: Register = on => {
     await trace($, e, voice)
     // 窓のボタンが送った言葉は、ボタンの側で止めを決めた。知らせ・ほかの会話・予約は、止めを変えない
     if (!PERSON.has(kind)) return next(e)
+    await syncLang($)
     if (moving !== undefined) {
       const from = moving.from
       if (Date.now() - moving.at > MOVE_MS) moving = undefined
@@ -734,11 +770,11 @@ export const register: Register = on => {
     // 声の「はい」「オッケー」では始めない。始めるのは窓の「決定事項を実行する」だけ
     if (voice) {
       // 作業の途中に届いた声は、止めをかけない（決定事項を実行している作業を止めないため）。新しいお願いなら確かめる
-      if (e.turnId !== undefined) return next({ ...e, context: [...(e.context ?? []), MIDWAY] })
-      await note($, { gate: body.slice(0, 200) || '（声のお願い）', note: '' })
+      if (e.turnId !== undefined) return next({ ...e, context: [...(e.context ?? []), W().midway] })
+      await note($, { gate: body.slice(0, 200) || W().voiceReq, note: '' })
       // 決定欄とボタンが見えるように、窓を開く
-      void $.ui.open({ id: PANE, title: TITLE }).catch(() => undefined)
-      return next({ ...e, context: [...(e.context ?? []), RULE] })
+      void $.ui.open({ id: PANE, title: W().title }).catch(() => undefined)
+      return next({ ...e, context: [...(e.context ?? []), W().rule] })
     }
     // 文字で打ったお願いは、使う人が見てから送ったので待たない
     if (l.gate !== '') await note($, { gate: '' })
@@ -748,7 +784,8 @@ export const register: Register = on => {
 
   on('turn.start', async ($, e, next) => {
     if (e.agentId === undefined) {
-      await update($, view, (v): View => ({ ...v, mood: 'thinking', doing: '考えています' }))
+      await syncLang($)
+      await update($, view, (v): View => ({ ...v, mood: 'thinking', doing: W().thinking }))
     }
 
     return next(e)
@@ -759,11 +796,7 @@ export const register: Register = on => {
     const name: string = e.tool
     const a = e as unknown as Record<string, unknown>
     if (!isFree(name) && !readOnlyCall(name, a) && (await read($, listen)).gate !== '') {
-      return {
-        deny:
-          'aichan-koe: 声で届いたお願いは、まだ実行の合図がありません。分かったことを短く言い直して「これでよいですか？」と聞き、' +
-          '「まとめ」の番号つきの行で決定欄に入れて、使う人が愛ちゃんの窓の「決定事項を実行する」を押すのを待ってください。',
-      }
+      return { deny: W().deny }
     }
     if (name === 'mcp__ccd_turn__update_plan') {
       await update($, view, (v): View => ({ ...v, plan: nextPlan(v.plan, a) }))
@@ -785,7 +818,7 @@ export const register: Register = on => {
     const done = await next(e)
     if (e.agentId !== undefined) return done
     if (e.reason === 'answer') {
-      await update($, view, (v): View => ({ ...v, mood: 'idle', doing: WAITING }))
+      await update($, view, (v): View => ({ ...v, mood: 'idle', doing: W().waiting }))
       const l = await read($, listen)
       // まとめのない返事（読むだけのお願いの答えなど）は、決定欄をそのままにする
       const sum = l.gate !== '' ? listed(e.answer) : ''
@@ -796,14 +829,14 @@ export const register: Register = on => {
           ...x,
           draft: sum,
           field: x.field + 1,
-          note: '話のまとめを決定欄に入れました。決まったら「決定事項を実行する」を押してください',
+          note: W().noteSummary,
         }))
       }
     } else {
       await update($, view, (v): View => ({
         ...v,
         mood: 'idle',
-        doing: e.reason === 'aborted' ? '止めました' : 'うまくいきませんでした',
+        doing: e.reason === 'aborted' ? W().stopped : W().failed,
       }))
     }
 
@@ -828,77 +861,75 @@ export const register: Register = on => {
     const memos = await read($, memo)
     const Progress = 'Progress' in els ? els.Progress : undefined
     const steps = v.plan.slice(0, 9)
+    // 窓の言葉（初めは日本語）。前に出した決まった様子の文も、いまの言葉で出す
+    const L: Lang = toLang(await read($, langView)) ?? 'ja'
+    const t = WORDS[L]
+    const doing = restate(v.doing, L)
 
     return (
       <Box flexDirection="column" gap={1}>
         {w.percent !== undefined && Progress !== undefined && (
           <Progress
-            label="今週の使用量（プランの7日の枠）"
+            label={t.weekLabel}
             value={Math.min(100, w.percent)}
             max={100}
-            valueText={`${w.percent}% 使用済み`}
+            valueText={t.weekUsed(w.percent)}
             color={w.percent >= 90 ? 'red' : undefined}
           />
         )}
-        {w.percent !== undefined && Progress === undefined && <Text>今週の使用量（プランの7日の枠）：{w.percent}% 使用済み</Text>}
+        {w.percent !== undefined && Progress === undefined && <Text>{t.weekLine(w.percent)}</Text>}
         {w.percent !== undefined && (
           <Text dimColor>
-            {resetText(w)}
-            {w.at !== undefined ? `（${w.at} に読んだ・30分ごと）` : ''}
+            {resetText(w, t)}
+            {w.at !== undefined ? t.weekRead(w.at) : ''}
           </Text>
         )}
-        {w.percent === undefined && <Text dimColor>今週の使用量：まだ読めていません（返事のあとと30分ごとに読みます）</Text>}
+        {w.percent === undefined && <Text dimColor>{t.weekNone}</Text>}
         {r.left !== undefined && Progress !== undefined && (
           <Progress
-            label="会話の残り（クリアの目安まで）"
+            label={t.roomLabel}
             value={r.left}
             max={100}
-            valueText={`あと ${r.left}%`}
+            valueText={t.roomLeft(r.left)}
             color={r.left < WARN_LEFT ? 'red' : undefined}
           />
         )}
-        {r.left !== undefined && Progress === undefined && <Text>会話の残り（クリアの目安まで）：あと {r.left}%</Text>}
-        {r.left === undefined && <Text dimColor>会話の残り：次の返事のあとに出ます</Text>}
+        {r.left !== undefined && Progress === undefined && <Text>{t.roomLine(r.left)}</Text>}
+        {r.left === undefined && <Text dimColor>{t.roomNone}</Text>}
         {r.left !== undefined && r.left < WARN_LEFT && (
           <Text bold color="red">
-            残りが{WARN_LEFT}%を切りました。引き継ぎ書を書いてクリアしましょう
+            {t.roomWarn(WARN_LEFT)}
           </Text>
         )}
-        {pic !== undefined && Svg !== undefined && <Svg source={pic} width={240} alt="Claudeの愛ちゃん" />}
+        {pic !== undefined && Svg !== undefined && <Svg source={pic} width={240} alt={t.alt} />}
         {pic !== undefined && Svg === undefined && Image !== undefined && (
-          <Image source={{ png: pic }} columns={30} rows={14} alt="Claudeの愛ちゃん" />
+          <Image source={{ png: pic }} columns={30} rows={14} alt={t.alt} />
         )}
-        {e2.state === 'talk' && <Text color="green">通話の声に合わせて口を動かしています</Text>}
-        {e2.state === 'wait' && e2.heard && <Text dimColor>通話の声を聞いています（{e2.at} から）</Text>}
+        {e2.state === 'talk' && <Text color="green">{t.earTalk}</Text>}
+        {e2.state === 'wait' && e2.heard && <Text dimColor>{t.earWait(e2.at)}</Text>}
         {e2.state === 'wait' && !e2.heard && (
-          <Text dimColor>
-            通話の声を聞いています（{e2.at} から）。まだ声が来ていません。Claude のアプリの通話の「出力」を「複数出力装置 2ch」にすると、口が動きます
-          </Text>
+          <Text dimColor>{t.earWaitNone(e2.at)}</Text>
         )}
         {e2.state === 'fail' && (
-          <Text color="red">
-            通話の声を聞けませんでした（{e2.at}）：{e2.note}。5分たって次の声のお願いが届けば、聞き直します
-          </Text>
+          <Text color="red">{t.earFail(e2.at, e2.note)}</Text>
         )}
         {l.gate !== '' && (
           <Box flexDirection="column" borderStyle="round" paddingX={1}>
-            <Text bold>声のお願いの確かめ待ち</Text>
+            <Text bold>{t.gateHead}</Text>
             <Text>{l.gate}</Text>
-            <Text dimColor>
-              話のまとめ（決めること）が、下の決定欄に番号つきで入ります。2人で決まったら、決定欄を直してから「決定事項を実行する」を押してください。そこから作業が始まります（声の「はい」「オッケー」では始まりません）
-            </Text>
-            <Text dimColor>読むだけのお願い（ファイル・DM・ルーム・係の様子・Web のページを読む）は、ボタンなしで進みます</Text>
+            <Text dimColor>{t.gateHelp}</Text>
+            <Text dimColor>{t.gateRead}</Text>
             <Box flexDirection="row" gap={1}>
-              <Button key="wrong" label="ちがう" onPress={() => wrong($)} />
+              <Button key="wrong" label={t.wrong} onPress={() => wrong($)} />
             </Box>
           </Box>
         )}
-        <Text bold>{v.doing}</Text>
+        <Text bold>{doing}</Text>
         {steps.length > 0 && (
           <Box flexDirection="column">
             {steps.map(s => (
               <Text dimColor={s.status === 'completed'} bold={s.status === 'in_progress'}>
-                {s.status === 'completed' ? '✓ ' : s.status === 'in_progress' ? '▶ ' : '・'}
+                {s.status === 'completed' ? t.done : s.status === 'in_progress' ? t.now : t.todo}
                 {s.content}
               </Text>
             ))}
@@ -906,19 +937,22 @@ export const register: Register = on => {
         )}
         {memos.length > 0 && (
           <Box flexDirection="column" borderStyle="round" paddingX={1}>
-            <Text bold>あとでメモ（Claude Code が書いています）</Text>
+            <Text bold>{t.memoHead}</Text>
             {memos.map(m => (
               <Text>
-                {m.id}. {m.text}（{m.at}）
+                {m.id}. {m.text}
+                {t.po}
+                {m.at}
+                {t.pc}
               </Text>
             ))}
           </Box>
         )}
-        <Text bold>決定欄</Text>
+        <Text bold>{t.decisionHead}</Text>
         {Input !== undefined && (
           <Input
             key={`in-${l.field}`}
-            placeholder="ここに書いて「決定事項を実行する」で送ります"
+            placeholder={t.placeholder}
             value={l.draft}
             rows={6}
             submitLabel="Enter"
@@ -929,7 +963,7 @@ export const register: Register = on => {
           />
         )}
         <Box flexDirection="row" gap={1}>
-          <Button key="send" variant="primary" label="決定事項を実行する" onPress={() => send($, typed)} />
+          <Button key="send" variant="primary" label={t.runLabel} onPress={() => send($, typed)} />
         </Box>
         {l.note !== '' && <Text dimColor>{l.note}</Text>}
       </Box>
