@@ -7,7 +7,7 @@ A mod (plugin) for the Claude Code desktop app that shows a small window with a 
 - **Ai-chan** (愛ちゃん) is the character's name. 愛 (*ai*) means "love" and sounds like "AI"; *-chan* is a friendly, casual suffix used for names in Japanese.
 - **koe** (声) means "voice".
 
-Version: 0.17.0
+Version: 0.18.1
 
 > **The window speaks Japanese, English, or Hindi.** Japanese is the default. Type `/aichan-lang en` for English or `/aichan-lang hi` for Hindi (see [Choosing the window language](#choosing-the-window-language)). The comments in the code are in Japanese. Below, button names are given in English, with the Japanese label in parentheses.
 
@@ -28,9 +28,10 @@ Version: 0.17.0
 - **Fixed read-only checks** (the tool `mcp__aichan-koe__check`): Claude can look at another machine (for example its version, or whether a service answers) by naming a check from your own table. Claude cannot change what a check runs, and the tool also works while a voice request waits for the button. See [Fixed read-only checks](#fixed-read-only-checks).
 - **Later memo** (あとでメモ, the tool `mcp__aichan-koe__memo`): when Claude cannot take on a request right now, it writes it down and the memo is listed in the window. Claude removes each memo itself when it is done.
 - **Lip sync with the call audio (macOS only).**
-  - Set the Claude app's call output to a **Multi-Output Device** (made in Audio MIDI Setup, combining your speakers and BlackHole 2ch). The call audio then also goes to BlackHole 2ch.
-  - Only while a call is going on, the mod uses ffmpeg to read the volume of BlackHole 2ch every 0.1 seconds, and moves Ai-chan's mouth while a voice is coming in.
-  - If no call audio arrives for 15 minutes, it stops listening by itself.
+  - **With Ai-chan's Ear** (愛ちゃんの耳, a small helper app that you build on your own Mac): the mod listens to the sound of the Claude app only. The mouth moves whichever sound output you use, and no Multi-Output Device is needed. It also moves while you type to Claude during a call. See [Ai-chan's Ear](#ai-chans-ear).
+  - **Without it:** set the Claude app's call output to a **Multi-Output Device** (made in Audio MIDI Setup, combining your speakers and BlackHole 2ch). The call audio then also goes to BlackHole 2ch, and the mod uses ffmpeg to read its volume every 0.1 seconds. Listening starts when your words arrive by voice.
+  - Either way, the mod listens only around a call: when no voice has come in for 15 minutes, it stops by itself. With Ai-chan's Ear, it keeps listening for as long as the call goes on.
+- **Choosing the sound output** (needs Ai-chan's Ear): the **Sound output** list (音の出口) under Ai-chan's picture shows the connected speakers, earphones, displays, and AirPlay devices. Picking one changes the sound output of the whole Mac, the same as choosing it in the Sound settings.
 
 ## Removed features
 
@@ -71,14 +72,43 @@ The tool `mcp__aichan-koe__check` runs only the checks written in your own table
 - A check is never run when its host, or the address the host resolves to, contains `cp2p`, or when it resolves to the same address as the ssh host `cp2p`. That is the author's production server; change `NEVER_RE` in `hooks/check.ts` for your own.
 - Editing the table is an ordinary file edit, so while a voice request waits, it is blocked until you press the button like any other write.
 
+## Ai-chan's Ear
+
+Ai-chan's Ear (愛ちゃんの耳, `aichan-ear.app`) is a small helper app for lip sync and for choosing the sound output. It is optional: without it, the rest of the mod works the same, lip sync uses BlackHole 2ch, and the sound output list is not shown.
+
+**What it looks at**
+
+- It listens to the sound of the Claude app only, and turns it into one number: how loud it is, 10 times a second. Of the sound, only that number is passed to the window, inside your Mac. The sound itself is not recorded, saved, or sent anywhere.
+- To tell whether a call is going on, it asks macOS which apps are using audio, and the mod checks only whether the Claude app is playing sound. This happens when you open the window with `/aichan`, when you send a typed message, and every 30 seconds once the window has been shown.
+
+**What you need**
+
+- macOS 14.4 or later
+- A Mac with Apple silicon
+- Xcode Command Line Tools (`xcode-select --install`)
+
+**How to build it**
+
+Only the source code is here (`ear/`); the built app is not included. Build it into `~/.claude/aichan-koe`, where the mod looks for it:
+
+```bash
+cd ~/.claude/skills/aichan-koe
+bash ear/build.sh ~/.claude/aichan-koe
+```
+
+- The first time it listens to a call, macOS asks whether to allow it to record system audio. The app is named 愛ちゃんの耳 and its explanation is in Japanese; it says that the app only looks at how loud the Claude app is, and does not record, keep, or send the sound. Lip sync works after you allow it.
+- If you can hear the voice but the mouth does not move, check the system audio recording permission in System Settings > Privacy & Security.
+- `build.sh` stops if the app is already there. To build it again, move the old app away first. macOS may then ask for permission again.
+
 ## Call time left
 
 The window cannot read when a call started or how long the app lets it run, so it counts for itself:
 
-- The call starts when words first arrive by voice after more than 20 minutes without any (or for the first time). While call audio is heard on BlackHole 2ch, the call counts as still going.
+- The call starts when words first arrive by voice after more than 20 minutes without any (or for the first time). While call audio is heard (through Ai-chan's Ear or BlackHole 2ch), the call counts as still going.
 - The limit is 180 minutes at first. Change it with `/aichan-call 180` (1 to 600 minutes); `/aichan-call` alone shows the current limit. Set it to the limit of your own app or plan.
 - The gauge goes down every 30 seconds. It turns yellow with 10 minutes left and red with 1 minute left, and a red line says when the limit has passed.
 - If you call again (for example after the call was cut off), press "Restart the call timer" to count from now.
+- If the Mac was restarted after the call began, that call is over, so the next words by voice start a new count, even within 20 minutes.
 - After more than 20 minutes without any voice, the gauge disappears. The start time is kept across conversations, so clearing the conversation during a call does not reset it.
 
 ## Counting compactions
@@ -92,8 +122,9 @@ The window cannot read when a call started or how long the app lets it run, so i
 
 - The Claude Code desktop app, in a version that supports mods.
 - macOS. The author only uses it on a Mac, and lip sync relies on macOS audio tools. Other systems have not been tried.
-- ffmpeg, expected at `/opt/homebrew/bin/ffmpeg` (install it with Homebrew).
-- For lip sync only: BlackHole 2ch, and a Multi-Output Device made in Audio MIDI Setup.
+- For lip sync only, one of these two:
+  - Ai-chan's Ear: macOS 14.4 or later, Apple silicon, and Xcode Command Line Tools (see [Ai-chan's Ear](#ai-chans-ear)).
+  - ffmpeg, expected at `/opt/homebrew/bin/ffmpeg` (install it with Homebrew), BlackHole 2ch, and a Multi-Output Device made in Audio MIDI Setup.
 
 ## Installation
 
@@ -113,6 +144,8 @@ The type definitions (`.claude-plugin/types/`) are generated by the app's mod to
 - `hooks/lang.ts`: the words of the window in Japanese, English, and Hindi
 - `hooks/check.ts`: the fixed read-only checks (`mcp__aichan-koe__check`)
 - `checks.example.json`: an example of the check table
+- `hooks/ear.ts`: reads the answers of Ai-chan's Ear (sound outputs, and whether a call is going on)
+- `ear/`: the source code of Ai-chan's Ear (`ear.swift`, `Info.plist`, and `build.sh`, which builds it)
 - `hooks/readonly.ts`: tells read-only commands and browser actions apart from the rest
 - `hooks/pics.ts`: the five faces shown in the window (SVG, generated by `tools/draw.py`)
 - `assets/`: the window's pictures (SVG, plus PNG for text-only surfaces)
@@ -123,6 +156,7 @@ The type definitions (`.claude-plugin/types/`) are generated by the app's mod to
 ## Things to know
 
 - The mod writes temporary files to `/tmp/aichan-koe/`: `ear.txt` (the state of the lip-sync listener) and `last-prompt.txt` (the first 600 characters of the latest message, kept to check how voice messages are recognized).
+- With Ai-chan's Ear, the mouth can also move with other sounds of the Claude app, such as notification sounds or a video playing in the app's browser.
 - It was originally made for one person's own workflow. The Japanese text contains names of tools the author uses (such as CP2P) and notes with the dates when things were decided.
 
 ## About the pictures

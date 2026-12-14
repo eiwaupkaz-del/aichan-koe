@@ -3,8 +3,9 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, SessionRateLimit } from 'claude-code'
 
-import type { CallView, EarView, Lang, Listen, Memo, Mood, Room, Squeeze, Step, View, Week } from '../types'
+import type { CallView, EarView, Lang, Listen, Memo, Mood, OutView, Room, Squeeze, Step, View, Week } from '../types'
 import { runCheck, tableNames } from './check'
+import { EAR_APP, isCalling, parseOuts, pickable } from './ear'
 import { NAME, WORDS, restate, toLang } from './lang'
 import type { Words } from './lang'
 import { SVG } from './pics'
@@ -83,6 +84,7 @@ const SQUEEZE_LIMIT = 10
 const SQUEEZE_KEEP = 100
 // 通話の残り時間（0.17.0・12/13 企画会議の決定：案A）。窓は通話の始まりと上限をじかには知れないので、
 // 声の言葉が20分より長いすき間のあとに届いた時刻を始まりとし、上限は /aichan-call で決める（初めは180分）。
+// Mac を立ち上げ直したら通話は切れているので、20分たっていなくても次の声から数え直す（0.17.1）。
 // 通話はクリアのあとも続くので、会話ごとの値でなく $.store の 'call'（始まりと最後の声の時刻）に残す。残り10分で黄色、1分で赤
 const CALL_GAP_MS = 20 * 60 * 1000
 const CALL_LIMIT_MIN = 180
@@ -111,6 +113,9 @@ function flap($: Dollar, ctl: AbortController): void {
   })
 }
 // 通話の声に合わせて口を動かす（12/13 企画会議の決定）。
+// 0.18.0（12/14 決定）：愛ちゃんの耳（hooks/ear.ts の aichan-ear.app）があれば、Claude のアプリの声だけをじかに聞く。
+// 音の出口はさわらないので、イヤホンでもスピーカーでも口が動き、キーボードの音量も使える。大きさの行は ffmpeg と同じ形（RMS_level=）で届く。
+// 愛ちゃんの耳がないときは、下の今までの形で聞く。
 // Claude のアプリの通話の出力を「複数出力装置 2ch」（MacBook のスピーカーと BlackHole 2ch）にすると、通話の声が BlackHole 2ch にも流れる。
 // 通話の間だけ ffmpeg で BlackHole 2ch の音の大きさを 0.1 秒ごとに読み、音が来ている間だけ口をパクパクさせる。
 // Mac 全体の出口は変えない（BlackHole に来るのは、出力にそれを選んだアプリの音だけ）。音が来ないときは何もしない。
@@ -127,7 +132,10 @@ const EAR_RETRY_MS = 5 * 60 * 1000
 let ear: ReturnType<Dollar['process']['spawn']> | undefined
 // 聞く係の様子（窓の絵のすぐ下に出す・12/13 決定：窓の下はスクロールできず見えなかった）
 // off：聞いていない wait：聞いている talk：口を動かしている fail：聞けなかった。heard：この通話で声が来たか
-const earView = atom({ plugin: 'aichan-koe', key: 'ear' } as const, { state: 'off', note: '', at: '', heard: false } as EarView, { shape: 'ear-1' })
+const earView = atom({ plugin: 'aichan-koe', key: 'ear' } as const, { state: 'off', note: '', at: '', heard: false, direct: false } as EarView, { shape: 'ear-2' })
+// 音の出口の一覧（0.18.0）。始まったとき・お願いのたび・窓を出している間は30秒ごとに読む。変わったときだけ窓を描き直す
+const outView = atom({ plugin: 'aichan-koe', key: 'outs' } as const, { list: [], err: '' } as OutView, { shape: 'outs-1' })
+let paneSeen = false
 const EAR_LOG = '/tmp/aichan-koe/ear.txt'
 let earFailedAt = 0
 let quietFrames = 0
@@ -175,16 +183,96 @@ async function earLog($: Dollar, text: string): Promise<void> {
   }
 }
 
-// 通話の声を聞き始める（声の通話の言葉が届いたとき）。通話が終わって15分たつと、自分で止まる
-function listenCall($: Dollar): void {
-  if (ear !== undefined || Date.now() - earFailedAt < EAR_RETRY_MS) return
+// 愛ちゃんの耳の置き場。ないときは undefined（あとで置かれることがあるので、ないことは覚えない）
+let earPath: string | undefined
+async function earBin($: Dollar): Promise<string | undefined> {
+  if (earPath !== undefined) return earPath
+  try {
+    const h = await homeDir($)
+    if (!h.startsWith('/')) return undefined
+    const p = `${h}/${EAR_APP}`
+    await $.fs.stat(p)
+    earPath = p
+    return p
+  } catch {
+    return undefined
+  }
+}
+
+// 音の出口の一覧を読む。変わっていないときは窓を描き直さない（選んでいる途中の欄を閉じないため）
+async function readOuts($: Dollar): Promise<void> {
+  try {
+    const bin = await earBin($)
+    if (bin === undefined) return
+    const r = await $.process.run([bin, 'list'], { timeoutMs: 5000 })
+    const list = parseOuts(r.stdout)
+    if (list.length === 0) return
+    const v = await read($, outView)
+    if (JSON.stringify(v.list) !== JSON.stringify(list)) await update($, outView, (x): OutView => ({ ...x, list }))
+  } catch {
+    // 読めないときは今の一覧のまま
+  }
+}
+
+// 選ぶ欄で選んだ出口に変える（Mac 全体の音の出口・サウンドで選ぶのと同じ）
+async function pickOut($: Dollar, uid: string): Promise<void> {
+  let why = ''
+  try {
+    const bin = await earBin($)
+    if (bin === undefined) return
+    const r = await $.process.run([bin, 'set', uid], { timeoutMs: 8000 })
+    const list = parseOuts(r.stdout)
+    if (r.exitCode === 0 && list.some(o => o.uid === uid && o.now)) {
+      await update($, outView, (): OutView => ({ list, err: '' }))
+      return
+    }
+    why = r.stderr.trim()
+  } catch (err) {
+    why = err instanceof Error ? err.message : String(err)
+  }
+  const note = (why || '?').replace(/\s+/g, ' ').slice(0, 120)
+  try {
+    await update($, outView, (x): OutView => ({ ...x, err: note }))
+    await readOuts($)
+  } catch {
+    // 窓が閉じていたら何もしない
+  }
+}
+
+// 通話中なら聞き始める（0.18.1・12/14）。文字でやりとりしている間も、通話の Claude は声で話すので、声の言葉が届くのを待たない。
+// 窓を開いたとき・お願いのたび・窓を出している間は30秒ごとに見る。通話の間は、声が15分来なくても聞き続ける
+async function watchCall($: Dollar): Promise<void> {
+  try {
+    const bin = await earBin($)
+    if (bin === undefined) return
+    const r = await $.process.run([bin, 'procs'], { timeoutMs: 5000 })
+    if (r.exitCode !== 0 || !isCalling(r.stdout)) return
+    callUntil = Math.max(callUntil, Date.now() + CALL_QUIET_MS)
+    await listenCall($)
+  } catch {
+    // 見られないときは、今までどおり声の言葉が届いたときに聞き始める
+  }
+}
+
+// 通話の声を聞き始める（声の通話の言葉が届いたとき・通話中と分かったとき）。通話が終わって15分たつと、自分で止まる
+let earStarting = false
+async function listenCall($: Dollar): Promise<void> {
+  if (ear !== undefined || earStarting || Date.now() - earFailedAt < EAR_RETRY_MS) return
+  earStarting = true
+  const bin = await earBin($).finally(() => {
+    earStarting = false
+  })
+  const direct = bin !== undefined
   const stream = $.process.spawn({
-    argv: [FFMPEG, '-nostdin', '-hide_banner', '-loglevel', 'info', '-f', 'avfoundation', '-i', EAR_IN, '-af', EAR_FILTER, '-f', 'null', '-'],
+    argv:
+      bin !== undefined
+        ? [bin, 'listen']
+        : [FFMPEG, '-nostdin', '-hide_banner', '-loglevel', 'info', '-f', 'avfoundation', '-i', EAR_IN, '-af', EAR_FILTER, '-f', 'null', '-'],
   })
   ear = stream
   quietFrames = 0
-  void update($, earView, (): EarView => ({ state: 'wait', note: '', at: clock(), heard: false }))
-  void earLog($, W().earLogStart(EAR_IN))
+  void update($, earView, (): EarView => ({ state: 'wait', note: '', at: clock(), heard: false, direct }))
+  void earLog($, W().earLogStart(direct ? 'aichan-ear' : EAR_IN))
   void (async () => {
     let heard = false
     let errText = ''
@@ -233,7 +321,7 @@ function listenCall($: Dollar): void {
         await mouthOff($)
         if (!heard) {
           const note = (errText.trim() || why || W().earStopped).replace(/\s+/g, ' ').slice(0, 160)
-          await update($, earView, (): EarView => ({ state: 'fail', note, at: clock(), heard: false }))
+          await update($, earView, (): EarView => ({ state: 'fail', note, at: clock(), heard: false, direct }))
           await earLog($, W().earLogFail(note))
         } else {
           await update($, earView, (x): EarView => ({ ...x, state: 'off', at: clock() }))
@@ -723,11 +811,27 @@ async function addSqueeze($: Dollar): Promise<void> {
 }
 
 // 通話の始まりと最後の声の時刻（$.store の 'call'）と、上限（$.store の 'callLimit'・分）
+// 始まりより後に Mac が立ち上がっていたら、その通話はもう切れているので「通話なし」とする（0.17.1・目印 aichan-koe-reboot-call-v1）。
+// 20分以内にかけ直しても、次の声から新しい通話として数える
 async function readCall($: Dollar): Promise<{ start: number; last: number }> {
   const x = (await $.store.get('call')) as { start?: unknown; last?: unknown } | undefined
-  if (typeof x === 'object' && x !== null && typeof x.start === 'number' && typeof x.last === 'number') return { start: x.start, last: x.last }
+  if (typeof x !== 'object' || x === null || typeof x.start !== 'number' || typeof x.last !== 'number') return { start: 0, last: 0 }
+  if (x.start > 0 && x.start < (await bootMs($))) return { start: 0, last: 0 }
 
-  return { start: 0, last: 0 }
+  return { start: x.start, last: x.last }
+}
+
+// Mac が立ち上がった時刻（ミリ秒）。読めないときは 0（今までどおり、20分のすき間だけで見分ける）。
+// 時計が合わせ直されると立ち上がりの時刻も動くので、覚えずに毎回読む
+async function bootMs($: Dollar): Promise<number> {
+  try {
+    const r = await $.process.run(['/usr/sbin/sysctl', '-n', 'kern.boottime'], { timeoutMs: 3000 })
+    const sec = /\bsec\s*=\s*(\d+)/.exec(r.stdout)?.[1]
+
+    return sec === undefined ? 0 : Number(sec) * 1000
+  } catch {
+    return 0
+  }
 }
 
 async function readLimit($: Dollar): Promise<number> {
@@ -818,7 +922,12 @@ async function follow($: Dollar, from: string, to: string): Promise<void> {
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     // 通話の途中でクリアしたとき・読み直したときも、通話の残りを出し続ける（道具の登録が失敗しても動くように先に始める）
-    $.clock.every(CALL_TICK_MS, () => void tickCall($))
+    $.clock.every(CALL_TICK_MS, () => {
+      void tickCall($)
+      if (paneSeen) void readOuts($)
+      if (paneSeen) void watchCall($)
+    })
+    void readOuts($)
     void showCall($)
     await loadLang($)
     await registerCommands($)
@@ -952,6 +1061,7 @@ export const register: Register = on => {
 
   on('command.run', { command: 'aichan' }, async $ => {
     await $.ui.open({ id: PANE, title: W().title })
+    void watchCall($)
 
     return { text: W().opened }
   })
@@ -986,6 +1096,7 @@ export const register: Register = on => {
   // 読み上げは 12/13 に外した（Claude と通話で直接話すため）。コマンドは窓を開くだけにする
   on('command.run', { command: 'aichan-koe' }, async $ => {
     await $.ui.open({ id: PANE, title: W().title })
+    void watchCall($)
 
     return { text: W().koeOpened }
   })
@@ -1011,13 +1122,14 @@ export const register: Register = on => {
     }
     const body = bare(e.text)
     const l = await read($, listen)
+    void readOuts($)
     if (voice) {
       // 通話の残り時間を数える（0.17.0）
       await heardCall($)
       callUntil = Date.now() + CALL_QUIET_MS
       // 通話の声（BlackHole 2ch）に合わせて口を動かすため、通話の間だけ聞く
-      listenCall($)
-    }
+      void listenCall($).catch(() => undefined)
+    } else if (paneSeen) void watchCall($)
     // 声の「はい」「オッケー」では始めない。始めるのは窓の「決定事項を実行する」だけ
     if (voice) {
       // 作業の途中に届いた声は、止めをかけない（決定事項を実行している作業を止めないため）。新しいお願いなら確かめる
@@ -1105,6 +1217,11 @@ export const register: Register = on => {
     const Input = 'Input' in els ? els.Input : undefined
     const open = await read($, mouth)
     const e2 = await read($, earView)
+    paneSeen = true
+    const outs = await read($, outView)
+    const picks = pickable(outs.list)
+    const nowOut = picks.find(o => o.now)
+    const Select = 'Select' in els ? els.Select : undefined
     // 通話の声が来ている間は、会話の様子にかかわらず話している顔で口を開け閉めする
     const face: Mood = e2.state === 'talk' ? 'talking' : v.mood
     const pic = await picture($, face, Svg !== undefined ? 'svg' : 'png', face === 'talking' && !open)
@@ -1200,11 +1317,22 @@ export const register: Register = on => {
         {e2.state === 'talk' && <Text color="green">{t.earTalk}</Text>}
         {e2.state === 'wait' && e2.heard && <Text dimColor>{t.earWait(e2.at)}</Text>}
         {e2.state === 'wait' && !e2.heard && (
-          <Text dimColor>{t.earWaitNone(e2.at)}</Text>
+          <Text dimColor>{t.earWaitNone(e2.at, e2.direct)}</Text>
         )}
         {e2.state === 'fail' && (
           <Text color="red">{t.earFail(e2.at, e2.note)}</Text>
         )}
+        {Select !== undefined && picks.length > 0 && (
+          <Select
+            key="out"
+            label={t.outLabel}
+            options={picks.map(o => ({ value: o.uid, label: o.name }))}
+            value={nowOut?.uid}
+            onSelect={uid => void pickOut($, uid)}
+          />
+        )}
+        {nowOut?.kind === 'aggregate' && <Text dimColor>{t.outNoVolume}</Text>}
+        {outs.err !== '' && <Text color="red">{t.outFail(outs.err)}</Text>}
         {l.gate !== '' && (
           <Box flexDirection="column" borderStyle="round" paddingX={1}>
             <Text bold>{t.gateHead}</Text>

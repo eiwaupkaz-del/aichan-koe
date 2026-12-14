@@ -27,9 +27,14 @@ type Body = Extract<Parameters<typeof test>[1], (...a: never[]) => unknown>
 type Dollar = Parameters<Body>[0]
 type On = Parameters<Body>[1]
 // 窓の30秒ごとの見直しは session.start で始まるので、試しでも始める
-async function engine($: Dollar, on: On) {
+// boot：Mac が立ち上がった時刻（ミリ秒）。undefined なら読めない
+async function engine($: Dollar, on: On, boot: { at: number | undefined } = { at: T0 - 600 * MIN }) {
   const clock = mock.clock(on, { now: T0 })
   mock.store(on)
+  on('process.run', (_, e) => {
+    if (!e.argv.includes('kern.boottime') || boot.at === undefined) return { value: { exitCode: 1, stdout: '', stderr: 'no' } } as never
+    return { value: { exitCode: 0, stdout: `{ sec = ${Math.floor(boot.at / 1000)}, usec = 356678 } Mon Dec 14 04:21:46 2026\n`, stderr: '' } } as never
+  })
   on('command.register', () => ({ value: { command: 'x' } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('fs.write', () => ({ value: { version: 1 } }) as never)
@@ -131,4 +136,44 @@ test('通話の残り：英語とヒンディー語の言葉', async ($, on) => 
   all = await shown($)
   expect(all).toContain('180 min left (of 180)')
   expect(all).toContain('Restart the call timer')
+})
+
+// 0.17.1（12/14 決定）：12/14 4:21 に Mac を立ち上げ直し、20分たたずにかけ直したら、前の通話（1:11 から）の続きと数えて「残り0分」になった
+test('通話の残り：Mac を立ち上げ直したら、20分以内にかけ直しても新しい通話として数える', async ($, on) => {
+  const boot: { at: number | undefined } = { at: T0 - 600 * MIN }
+  const clock = await engine($, on, boot)
+  await $.prompt.submit(VOICE)
+  await clock.advance(15 * MIN)
+  await $.prompt.submit(VOICE)
+  expect(await shown($)).toContain('あと 165分')
+
+  // 5分後に立ち上げ直し、その3分後に次の声
+  await clock.advance(8 * MIN)
+  boot.at = T0 + 20 * MIN
+  await $.prompt.submit(VOICE)
+  expect(await shown($)).toContain('あと 180分（180分のうち）')
+
+  // 立ち上げ直したあとの通話は、そのまま減っていく
+  await clock.advance(10 * MIN)
+  await $.prompt.submit(VOICE)
+  expect(await shown($)).toContain('あと 170分（180分のうち）')
+})
+
+test('通話の残り：立ち上げ直したあと、声が来る前は前の通話のゲージを出さない', async ($, on) => {
+  const boot: { at: number | undefined } = { at: T0 - 600 * MIN }
+  const clock = await engine($, on, boot)
+  await $.prompt.submit(VOICE)
+  expect(await shown($)).toContain('通話の残り')
+  await clock.advance(5 * MIN)
+  boot.at = T0 + 4 * MIN
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  expect(await shown($)).not.toContain('通話の残り')
+})
+
+test('通話の残り：立ち上がりの時刻が読めないときは、今までどおり20分のすき間で見分ける', async ($, on) => {
+  const clock = await engine($, on, { at: undefined })
+  await $.prompt.submit(VOICE)
+  await clock.advance(10 * MIN)
+  await $.prompt.submit(VOICE)
+  expect(await shown($)).toContain('あと 170分（180分のうち）')
 })

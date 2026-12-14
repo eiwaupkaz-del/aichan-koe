@@ -38,7 +38,7 @@ export type Words = {
   toastLeft: (n: number) => string
   earTalk: string
   earWait: (at: string) => string
-  earWaitNone: (at: string) => string
+  earWaitNone: (at: string, direct: boolean) => string
   earFail: (at: string, note: string) => string
   earStopped: string
   earLogStart: (dev: string) => string
@@ -139,6 +139,10 @@ export type Words = {
   callSoon: string
   callOver: string
   callRestart: string
+  // 音の出口を選ぶ欄（0.18.0）
+  outLabel: string
+  outNoVolume: string
+  outFail: (note: string) => string
   callDesc: string
   callNow: (limit: number) => string
   callSet: (limit: number) => string
@@ -174,10 +178,12 @@ const ja: Words = {
   toastLeft: n => `会話の残りが ${n}% です。引き継ぎ書を書いてクリアしましょう`,
   earTalk: '通話の声に合わせて口を動かしています',
   earWait: at => `通話の声を聞いています（${at} から）`,
-  earWaitNone: at =>
-    `通話の声を聞いています（${at} から）。まだ声が来ていません。Claude のアプリの通話の「出力」を「複数出力装置 2ch」にすると、口が動きます`,
+  earWaitNone: (at, direct) =>
+    direct
+      ? `通話の声を聞いています（${at} から）。まだ声が来ていません。声が聞こえているのに口が動かないときは、システム設定の「プライバシーとセキュリティ」で、「愛ちゃんの耳」のシステムオーディオの録音をオンにしてください`
+      : `通話の声を聞いています（${at} から）。まだ声が来ていません。Claude のアプリの通話の「出力」を「複数出力装置 2ch」にすると、口が動きます`,
   earFail: (at, note) => `通話の声を聞けませんでした（${at}）：${note}。5分たって次の声のお願いが届けば、聞き直します`,
-  earStopped: '音を聞く係（ffmpeg）がすぐ止まりました',
+  earStopped: '音を聞く係がすぐ止まりました',
   earLogStart: dev => `聞き始めました（${dev}）`,
   earLogFail: note => `聞けませんでした：${note}`,
   earLogOff: '通話の声が15分来なかったので、聞くのをやめました',
@@ -283,6 +289,9 @@ const ja: Words = {
   callSoon: '通話が、あと1分ほどで切れます',
   callOver: '通話の上限の時間をこえました。切れていたら、かけ直して「通話をはじめから」を押してください',
   callRestart: '通話をはじめから',
+  outLabel: '音の出口',
+  outNoVolume: 'この出口は、キーボードで音量を変えられません。イヤホンかスピーカーを選ぶと変えられます',
+  outFail: note => `音の出口を変えられませんでした：${note}`,
   callDesc: '通話の上限の長さ（分）を決める。/aichan-call 180 のように打つ。数なしで、いまの長さを出す',
   callNow: n => `いまの通話の上限は ${n}分です。変えるときは /aichan-call 180 のように、分の数（1〜600）を打ってください。`,
   callSet: n => `通話の上限を ${n}分にしました。`,
@@ -306,10 +315,12 @@ const en: Words = {
   toastLeft: n => `Only ${n}% of the context is left. Write a hand-over note and clear the conversation.`,
   earTalk: 'Moving the mouth with the call audio',
   earWait: at => `Listening to the call audio (since ${at})`,
-  earWaitNone: at =>
-    `Listening to the call audio (since ${at}). No voice yet. To make the mouth move, set the call "Output" in the Claude app to your Multi-Output Device (speakers + BlackHole 2ch).`,
+  earWaitNone: (at, direct) =>
+    direct
+      ? `Listening to the call audio (since ${at}). No voice yet. If you can hear the voice but the mouth does not move, open System Settings > Privacy & Security and allow system audio recording for the aichan-ear app.`
+      : `Listening to the call audio (since ${at}). No voice yet. To make the mouth move, set the call "Output" in the Claude app to your Multi-Output Device (speakers + BlackHole 2ch).`,
   earFail: (at, note) => `Could not listen to the call audio (${at}): ${note}. It will try again when a voice request arrives after 5 minutes.`,
-  earStopped: 'The audio listener (ffmpeg) stopped right away',
+  earStopped: 'The audio listener stopped right away',
   earLogStart: dev => `Started listening (${dev})`,
   earLogFail: note => `Could not listen: ${note}`,
   earLogOff: 'No call audio for 15 minutes, so stopped listening',
@@ -415,6 +426,9 @@ const en: Words = {
   callSoon: 'The call will end in about 1 minute',
   callOver: 'The call time limit has passed. If the call was cut off, call again and press "Restart the call timer".',
   callRestart: 'Restart the call timer',
+  outLabel: 'Sound output',
+  outNoVolume: 'The volume keys do not work with this output. Pick your earphones or speakers to use them.',
+  outFail: note => `Could not change the sound output: ${note}`,
   callDesc: 'Set the voice call time limit in minutes, for example /aichan-call 180. Without a number, shows the current limit',
   callNow: n => `The call time limit is ${n} minutes. To change it, type the number of minutes (1-600), for example /aichan-call 180.`,
   callSet: n => `The call time limit is now ${n} minutes.`,
@@ -438,10 +452,12 @@ const hi: Words = {
   toastLeft: n => `बातचीत में सिर्फ़ ${n}% जगह बची है। हैंडओवर नोट लिखकर बातचीत साफ़ (clear) कर लें।`,
   earTalk: 'कॉल की आवाज़ के साथ मुँह हिला रही हूँ',
   earWait: at => `कॉल की आवाज़ सुन रही हूँ (${at} से)`,
-  earWaitNone: at =>
-    `कॉल की आवाज़ सुन रही हूँ (${at} से)। अभी कोई आवाज़ नहीं आई। मुँह हिलाने के लिए Claude ऐप में कॉल का "आउटपुट" अपने Multi-Output Device (स्पीकर + BlackHole 2ch) पर सेट करें।`,
+  earWaitNone: (at, direct) =>
+    direct
+      ? `कॉल की आवाज़ सुन रही हूँ (${at} से)। अभी कोई आवाज़ नहीं आई। अगर आवाज़ सुनाई दे रही है पर मुँह नहीं हिल रहा, तो System Settings > Privacy & Security में aichan-ear ऐप के लिए सिस्टम ऑडियो रिकॉर्डिंग चालू करें।`
+      : `कॉल की आवाज़ सुन रही हूँ (${at} से)। अभी कोई आवाज़ नहीं आई। मुँह हिलाने के लिए Claude ऐप में कॉल का "आउटपुट" अपने Multi-Output Device (स्पीकर + BlackHole 2ch) पर सेट करें।`,
   earFail: (at, note) => `कॉल की आवाज़ नहीं सुन सकी (${at}): ${note}। 5 मिनट बाद अगला आवाज़ वाला अनुरोध आने पर फिर से कोशिश करूँगी।`,
-  earStopped: 'आवाज़ सुनने वाला हिस्सा (ffmpeg) तुरंत रुक गया',
+  earStopped: 'आवाज़ सुनने वाला हिस्सा तुरंत रुक गया',
   earLogStart: dev => `सुनना शुरू किया (${dev})`,
   earLogFail: note => `सुन नहीं सकी: ${note}`,
   earLogOff: '15 मिनट तक कॉल की आवाज़ नहीं आई, इसलिए सुनना बंद किया',
@@ -547,6 +563,9 @@ const hi: Words = {
   callSoon: 'कॉल लगभग 1 मिनट में कट जाएगी',
   callOver: 'कॉल की समय-सीमा पूरी हो गई है। अगर कॉल कट गई हो, तो फिर से कॉल करें और "कॉल का समय फिर से शुरू करें" दबाएँ।',
   callRestart: 'कॉल का समय फिर से शुरू करें',
+  outLabel: 'आवाज़ का आउटपुट',
+  outNoVolume: 'इस आउटपुट पर कीबोर्ड से आवाज़ कम-ज़्यादा नहीं होती। ईयरफ़ोन या स्पीकर चुनें।',
+  outFail: note => `आवाज़ का आउटपुट नहीं बदल सकी: ${note}`,
   callDesc: 'वॉइस कॉल की समय-सीमा मिनटों में तय करें, जैसे /aichan-call 180। संख्या न देने पर मौजूदा सीमा दिखती है',
   callNow: n => `कॉल की समय-सीमा अभी ${n} मिनट है। बदलने के लिए मिनटों की संख्या (1-600) लिखें, जैसे /aichan-call 180।`,
   callSet: n => `कॉल की समय-सीमा अब ${n} मिनट है।`,

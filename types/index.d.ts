@@ -12,7 +12,11 @@ export type Memo = { id: number; text: string; at: string }
 export type Week = { percent?: number; resetsAt?: string; at?: string }
 // 通話の声を聞く係の様子（12/13）：state は off（聞いていない）・wait（聞いている）・talk（口を動かしている）・fail（聞けなかった）
 // note は聞けなかったわけ・at は時刻（HH:MM）・heard はこの通話で声が来たか
-export type EarView = { state: 'off' | 'wait' | 'talk' | 'fail'; note: string; at: string; heard: boolean }
+// direct：Claude のアプリの声をじかに聞いている（0.18.0・愛ちゃんの耳）。false は BlackHole 2ch を聞いている
+export type EarView = { state: 'off' | 'wait' | 'talk' | 'fail'; note: string; at: string; heard: boolean; direct: boolean }
+// 音の出口（0.18.0）：now はいま使っている出口。OutView の err は、変えられなかったわけ
+export type Out = { uid: string; name: string; kind: string; now: boolean }
+export type OutView = { list: Out[]; err: string }
 // 窓の言葉（0.16.0）：ja 日本語（初め）・en 英語・hi ヒンディー語。/aichan-lang で選ぶ
 export type Lang = 'ja' | 'en' | 'hi'
 // 圧縮の回数（0.17.0）：n はこの会話が圧縮（自動の要約・/compact）された回数
@@ -30,6 +34,7 @@ declare module 'claude-code' {
       week: Shaped<Week>
       mouth: boolean
       ear: Shaped<EarView>
+      outs: Shaped<OutView>
       lang: Shaped<Lang>
       squeeze: Shaped<Squeeze>
       call: Shaped<CallView>
